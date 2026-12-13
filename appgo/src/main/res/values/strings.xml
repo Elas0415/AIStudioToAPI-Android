@@ -3,6 +3,7 @@
     <string name="app_name">buildground</string>
 
     <string name="menu_reload">刷新页面</string>
+    <string name="menu_save">保存设置</string>
     <string name="menu_update">检查原项目更新</string>
     <string name="menu_restart">重启服务</string>
     <string name="menu_stop">停止服务</string>

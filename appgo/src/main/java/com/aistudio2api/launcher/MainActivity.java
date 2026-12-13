@@ -125,7 +125,13 @@ public class MainActivity extends AppCompatActivity {
     private static final String LOGIN_START_URL = "https://aistudio.google.com/";
 
     private ValueCallback<Uri[]> pendingFileCallback;
+
+    /** The console caches its width on first paint, before the WebView has its
+     *  final size, so the first load renders in a narrow column. One reload after
+     *  that paint fixes it; later loads are already correct. */
+    private boolean firstLoadReloaded;
     private final Handler handler = new Handler(Looper.getMainLooper());
+
     private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     private BroadcastReceiver stateReceiver;
@@ -217,8 +223,14 @@ public class MainActivity extends AppCompatActivity {
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
         // --- mobile browser (always on: this is how the console is opened) ---
+        // Honour the page's own viewport. With useWideViewPort off the console is
+        // laid out at the WebView default of 980 CSS px, so on a 1080px-wide phone
+        // only the left half of the settings page is visible and the save bar ends
+        // up off-screen. Wide viewport + overview makes it use device-width (or fit
+        // the 980px layout when the page has no meta), which is the mobile browser
+        // behaviour the console expects.
         ws.setUseWideViewPort(false);
-        ws.setLoadWithOverviewMode(false);
+        ws.setLoadWithOverviewMode(true);
         ws.setSupportZoom(true);
         ws.setBuiltInZoomControls(true);
         ws.setDisplayZoomControls(false);
@@ -272,7 +284,36 @@ public class MainActivity extends AppCompatActivity {
             public void onPageFinished(WebView view, String url) {
                 loading.setVisibility(View.GONE);
                 injectBlobHook(view);
+                view.evaluateJavascript(
+                        "(function(){var m=document.querySelector('meta[name=viewport]');"
+                                + "var el=document.querySelector('h1,header,main');"
+                                + "var r=el?el.getBoundingClientRect():null;"
+                                + "return [window.innerWidth,document.documentElement.clientWidth,"
+                                + "window.devicePixelRatio,screen.width,(m&&m.content)||'',"
+                                + "Math.round(window.visualViewport?window.visualViewport.scale*100:0),"
+                                + "Math.round(document.body.getBoundingClientRect().width),"
+                                + "Math.round(document.documentElement.scrollWidth),"
+                                + "Math.round(document.getElementById('app')?document.getElementById('app').getBoundingClientRect().width:0),"
+                                + "String(getComputedStyle(document.documentElement).zoom),"
+                                + "String(getComputedStyle(document.body).zoom),"
+                                + "Math.round(window.screen.availWidth),"
+                                + "r?Math.round(r.width)+'/'+Math.round(r.left):'none',"
+                                + "el?getComputedStyle(el).fontSize:''].join('|');})()",
+                        v -> Log.i("AIStudioWeb", "viewport " + v));
                 injectLoginHook(view);
+                injectLayoutCss(view);
+                if (!firstLoadReloaded && !loginOverlayVisible) {
+                    firstLoadReloaded = true;
+                    handler.postDelayed(() -> {
+                        if (webView != null && !loginOverlayVisible) {
+                            webView.reload();
+                        }
+                    }, 900);
+                }
+                // The first layout can happen before the WebView has its final
+                // width, leaving the console painted in a narrow column until the
+                // user interacts. Nudge a resize once the page settles.
+                view.evaluateJavascript("setTimeout(function(){window.dispatchEvent(new Event('resize'));},400);", null);
             }
 
             @Override
@@ -555,6 +596,21 @@ public class MainActivity extends AppCompatActivity {
             loginToken = token;
             loginPending = true;
             handler.post(MainActivity.this::showLoginOverlay);
+        }
+
+        @JavascriptInterface
+        public void onConfigSaved(String waaBackend) {
+            // v0.3.17 no longer persists WAA_BACKEND when it equals the default of
+            // the selected backend, so a save to SpiderMonkey is dropped from .env
+            // and the next start falls back to Camoufox. Remember the choice here;
+            // RuntimeEnv writes it back before the backend starts.
+            String value = waaBackend == null ? "" : waaBackend.trim().toLowerCase();
+            if (!"camoufox".equals(value) && !"spidermonkey".equals(value)) {
+                return;
+            }
+            getSharedPreferences(RuntimeEnv.STATE_PREFS, MODE_PRIVATE)
+                    .edit().putString(RuntimeEnv.PREF_WAA_BACKEND, value).apply();
+            Log.i(TAG, "remembered WAA backend: " + value);
         }
 
         @JavascriptInterface
@@ -895,7 +951,14 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         int id = item.getItemId();
-        if (id == R.id.action_reload) {
+        if (id == R.id.action_save) {
+            webView.evaluateJavascript(CLICK_SAVE_JS, v -> {
+                if (!"\"true\"".equals(v)) {
+                    toast("没有待保存的修改");
+                }
+            });
+            return true;
+        } else if (id == R.id.action_reload) {
             loginPending = false;
             webView.loadUrl(baseUrl());
             return true;
@@ -1320,10 +1383,13 @@ public class MainActivity extends AppCompatActivity {
                     + "function isLogin(u,m){if(String(m).toUpperCase()!=='POST')return false;"
                     + "var p=pathOf(u);if(p==='/api/accounts')return true;"
                     + "if(p.slice(0,14)!=='/api/accounts/')return false;return p.slice(-6)==='/login';}"
+                    + "function isConfig(u,m){return String(m).toUpperCase()==='PUT'&&pathOf(u)==='/api/config';}"
                     + "function nextToken(){window.__a2apiLoginToken=(window.__a2apiLoginToken||0)+1;"
                     + "return window.__a2apiLoginToken;}"
                     + "function started(u,t){try{AndroidLogin.onStarted(String(u||''),t);}catch(e){}}"
                     + "function finished(ok,d,t){try{AndroidLogin.onFinished(!!ok,String(d==null?'':d),t);}catch(e){}}"
+                    + "function noteConfig(b){try{var o=(typeof b==='string')?JSON.parse(b):b;"
+                    + "if(o&&typeof o.waa_backend==='string'&&o.waa_backend){AndroidLogin.onConfigSaved(String(o.waa_backend));}}catch(e){}}"
                     + "function taskID(o){try{return (o&&o.task&&o.task.id)||'';}catch(e){return '';}}"
                     + "function watch(t,id){"
                     + "if(!id){finished(true,'',t);return;}"
@@ -1343,8 +1409,11 @@ public class MainActivity extends AppCompatActivity {
                     + "var of=window.fetch;if(of){window.fetch=function(input,init){"
                     + "var url=(typeof input==='string')?input:(input&&input.url);"
                     + "var method=(init&&init.method)||(input&&input.method)||'GET';"
-                    + "var login=isLogin(url,method);var t=0;if(login){t=nextToken();started(url,t);}"
+                    + "var login=isLogin(url,method);var cfg=isConfig(url,method);"
+                    + "var body=cfg?((init&&init.body)||null):null;"
+                    + "var t=0;if(login){t=nextToken();started(url,t);}"
                     + "var p=of.apply(this,arguments);"
+                    + "if(cfg){p=p.then(function(r){if(r&&r.ok){noteConfig(body);}return r;});}"
                     + "if(login){p=p.then(function(r){"
                     + "if(r&&r.status===202){try{r.clone().json().then(function(o){watch(t,taskID(o));},function(){finished(true,'',t);});}catch(e){finished(true,'',t);}}"
                     + "else{finished(r&&r.ok,r&&r.status,t);}"
@@ -1352,14 +1421,47 @@ public class MainActivity extends AppCompatActivity {
                     + "return p;};}"
                     + "var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send;"
                     + "XMLHttpRequest.prototype.open=function(m,u){this.__a2m=m;this.__a2u=u;return oo.apply(this,arguments);};"
-                    + "XMLHttpRequest.prototype.send=function(){"
+                    + "XMLHttpRequest.prototype.send=function(body){"
                     + "var login=isLogin(this.__a2u,String(this.__a2m||'GET'));"
+                    + "var cfg=isConfig(this.__a2u,String(this.__a2m||'GET'));"
                     + "if(login){var self=this;var t=nextToken();started(this.__a2u,t);"
                     + "this.addEventListener('loadend',function(){"
                     + "if(self.status===202){var id='';try{id=taskID(JSON.parse(self.responseText));}catch(e){}watch(t,id);}"
                     + "else{finished(self.status>=200&&self.status<300,self.status,t);}});}"
+                    + "if(cfg&&!login){var x=this;this.addEventListener('loadend',function(){if(x.status>=200&&x.status<300){noteConfig(body);}});}"
                     + "return os.apply(this,arguments);};"
                     + "})();";
+
+
+    /** Clicks the console's own save button, wherever it sits on the page. */
+    private static final String CLICK_SAVE_JS =
+            "(function(){"
+                    + "var list=document.querySelectorAll('button');var best=null;"
+                    + "for(var i=0;i<list.length;i++){var b=list[i];"
+                    + "if(b.disabled)continue;"
+                    + "var t=(b.textContent||'').trim();"
+                    + "if(/^(保存并重启|保存|Save and restart|Save)$/i.test(t))best=b;}"
+                    + "if(best){best.click();return 'true';}return 'false';"
+                    + "})()";
+
+    /**
+     * v0.3.18 把「未保存修改」栏改成相对布局视口的固定浮层，窄屏上内容列被上游的
+     * 容器查询压窄、浮层也不横跨整宽。这条样式把它拉回 0.3.17 的观感：内容铺满，
+     * 未保存栏贴屏幕最下方并横跨整宽。
+     */
+    private static final String LAYOUT_CSS =
+            "html,body{width:100%!important;max-width:100%!important;overflow-x:hidden!important;}"
+                    + "#app{width:100%!important;max-width:100%!important;}"
+                    + "div[role='region'][aria-label]{left:0!important;right:0!important;"
+                    + "bottom:0!important;border-radius:0!important;}";
+
+    private void injectLayoutCss(WebView view) {
+        String js = "(function(){if(window.__a2apiLayoutCss)return;window.__a2apiLayoutCss=true;"
+                + "var s=document.createElement('style');s.id='a2api-layout';"
+                + "s.textContent=" + org.json.JSONObject.quote(LAYOUT_CSS) + ";"
+                + "(document.head||document.documentElement).appendChild(s);})();";
+        view.evaluateJavascript(js, null);
+    }
 
     private void injectLoginHook(WebView view) {
         view.evaluateJavascript(LOGIN_HOOK_JS, null);

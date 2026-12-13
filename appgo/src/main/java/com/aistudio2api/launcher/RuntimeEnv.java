@@ -57,6 +57,9 @@ final class RuntimeEnv {
      * download the browser version it needs by itself.
      */
     static final String ROOT_MARKER = ".extracted-go-v6";
+    /** SharedPreferences file for launcher state that must survive a backend rewrite of .env. */
+    static final String STATE_PREFS = "launcher";
+    static final String PREF_WAA_BACKEND = "waa_backend";
     /**
      * Bumped whenever anything under {@code assets/novnc} changes, otherwise an
      * existing install keeps the previously deployed copy (the deploy is
@@ -1163,11 +1166,20 @@ final class RuntimeEnv {
                 : (apiKey == null ? "" : apiKey.trim());
         values.put("PROXY_API_KEY", effectiveKey);
         writeAppConfig(effectiveKey);
-        // The rootfs now ships Camoufox 152.0.4-beta.29, the version AIStudio2API
-        // v0.2.13 expects. Keep the browser-backed WAA as the default; `go` is
-        // still available by setting WAA_BACKEND=go for a browserless runtime.
-        // First-run defaults only; a value saved in the console wins.
-        putDefault(values, "WAA_BACKEND", "camoufox");
+        // WAA_BACKEND is left to the backend: v0.3.17 defaults to spidermonkey,
+        // and writing an old "camoufox" default here silently overrides it (the
+        // backend drops the key when saving spidermonkey, so the launcher would
+        // put camoufox back on the next start). The console choice is restored
+        // from SharedPreferences right below.
+        // v0.3.17 drops WAA_BACKEND from .env when it equals the default of the
+        // selected backend (saving SpiderMonkey writes nothing), so the next start
+        // would fall back to Camoufox. The console hook records the user's choice;
+        // restore it here before the backend reads the file.
+        String rememberedBackend = ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                .getString(PREF_WAA_BACKEND, null);
+        if ("camoufox".equals(rememberedBackend) || "spidermonkey".equals(rememberedBackend)) {
+            values.put("WAA_BACKEND", rememberedBackend);
+        }
         putDefault(values, "AUTO_START", "false");
         putDefault(values, "LOG_FILE", "true");
         putDefault(values, "LOG_MAX_TOTAL_MB", "200");
